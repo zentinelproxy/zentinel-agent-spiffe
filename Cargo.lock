@@ -3314,9 +3314,9 @@ dependencies = [
 
 [[package]]
 name = "zentinel-agent-protocol"
-version = "0.6.69"
+version = "0.6.82"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dc20288432371bcbcf5017adfa4615f43022fecb32e6fcf84734c67d8ecdd65"
+checksum = "7866bf35b437ce95847d6e2f0fafed780a92836b26869bccb660d7c6ed7c0510"
 dependencies = [
  "anyhow",
  "async-trait",
