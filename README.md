@@ -24,28 +24,25 @@
   <a href="https://github.com/zentinelproxy">All repositories</a>
 </p>
 
-> [!WARNING]
-> **Do not rely on this agent for authentication yet.** Its policy (allowlist,
-> failure modes, header names; `require-mtls` also has a flag) can only be set through the
-> agent protocol's configure event. Zentinel 26.10_8 and later send the agent
-> block's `config { }` on every connection (releases up to 0.6.50 never did);
-> on those releases, or without a `config { }` block, the agent runs with its
-> defaults: mTLS not required and an empty allowlist that
-> allows every SPIFFE ID. Zentinel does not tell agents which client
-> certificate it verified, and does not set `X-Forwarded-Client-Cert` itself, so
-> that header is whatever the client or a TLS-terminating hop in front of
-> Zentinel sent ([#5](https://github.com/zentinelproxy/zentinel-agent-spiffe/issues/5)).
+> [!IMPORTANT]
+> **Needs Zentinel 26.12_15 or later, and a listener with `client-auth`.**
+> The agent takes the client's certificate from the request event
+> (`client_cert_chain`), which Zentinel fills with the chain its listener
+> verified in the TLS handshake. Older releases send none, and a listener
+> without `client-auth` sends none, so every request is then anonymous (or
+> `401` with `require-mtls`). The agent never reads a certificate from a
+> request header: `X-Forwarded-Client-Cert` is whatever the client sent, and a
+> copy of a real workload's certificate is not a secret
+> ([#5](https://github.com/zentinelproxy/zentinel-agent-spiffe/issues/5)).
 >
-> Until Zentinel passes the agent the certificate it verified, the agent
-> therefore fails closed: it never treats `X-Forwarded-Client-Cert` as
-> identity and removes it from the upstream request, never sets the identity
-> headers, and with `require-mtls` denies every request with `401`. The
-> opt-in `tls.trust-forwarded-client-cert` is refused. Client-supplied
-> identity headers are always removed.
+> The policy (allowlist, failure modes, header names; `require-mtls` also has
+> a flag) is set through the agent block's `config { }`. Without one the agent
+> runs with its defaults: mTLS not required and an empty allowlist that allows
+> every SPIFFE ID.
 
 For service-to-service traffic where each workload holds a SPIFFE X.509 SVID.
-The agent takes the certificate from `X-Forwarded-Client-Cert` (PEM,
-URL-encoded PEM, or base64 DER), validates it, matches the SPIFFE ID against an
+The agent takes the client certificate chain Zentinel verified, validates it
+against the SPIRE trust bundle, matches the SPIFFE ID against an
 allowlist (exact, prefix, regex, trust domain), and on success adds
 `X-SPIFFE-Id`, `X-SPIFFE-Trust-Domain`, `X-SPIFFE-Workload-Id`,
 `X-Auth-Method` and `X-Auth-Timestamp` to the upstream request. A rejected
@@ -67,9 +64,17 @@ system {
 }
 
 listeners {
-    listener "http" {
-        address "127.0.0.1:8080"
-        protocol "http"
+    listener "mtls" {
+        address "127.0.0.1:8443"
+        protocol "https"
+        tls {
+            cert-file "/etc/zentinel/server.crt"
+            key-file "/etc/zentinel/server.key"
+            // The SPIRE trust bundle (CA certificates) of the trust domains
+            // whose workloads may connect.
+            ca-file "/etc/zentinel/spire-bundle.pem"
+            client-auth #true
+        }
     }
 }
 
@@ -79,6 +84,10 @@ agents {
         events "request_headers"
         timeout-ms 100
         failure-mode "closed"
+        config {
+            tls { require-mtls #true }
+            allowlist { trust-domains "example.org" }
+        }
     }
 }
 
@@ -107,7 +116,9 @@ upstreams {
 }
 ```
 
-See the warning above for what this enforces today.
+The listener rejects a client without a certificate from `ca-file`; the agent
+then checks the chain again against the bundle it fetches from SPIRE, so a
+`ca-file` that trusts more than SPIRE does not widen who is accepted.
 
 ## Install
 
@@ -155,7 +166,7 @@ Command-line flags, the only settings read at startup:
 |---|---|---|---|
 | `--socket <PATH>` | `AGENT_SOCKET` | `/tmp/zentinel-spiffe.sock` | Unix socket to listen on |
 | `--grpc-address <ADDR>` | `AGENT_GRPC_ADDRESS` | none | Serve gRPC on this address instead of the socket |
-| `--spire-socket <PATH>` | `SPIRE_AGENT_SOCKET` | `/run/spire/sockets/agent.sock` | SPIRE agent socket; not connected to until the agent has a verified certificate source (#5) |
+| `--spire-socket <PATH>` | `SPIRE_AGENT_SOCKET` | `/run/spire/sockets/agent.sock` | SPIRE agent socket the trust bundles are fetched from |
 | `--require-mtls` | `SPIFFE_REQUIRE_MTLS` | off | Start with `tls.require-mtls` set (unreleased, `main` only). A configure event replaces the whole configuration, this setting included |
 | `-v, --verbose` | `SPIFFE_VERBOSE` | off | Debug logging |
 
@@ -174,8 +185,8 @@ from the command line:
 | `spire.bundle-refresh-interval` | `300` | Seconds between trust bundle refreshes |
 | `spire.api-timeout-ms` | `5000` | Workload API timeout |
 | `tls.client-cert-header` | `X-Forwarded-Client-Cert` | Client certificate header; never read as identity, and removed from the upstream request together with `X-Forwarded-Client-Cert` |
-| `tls.require-mtls` | `false` | Reject requests without a verified identity (currently every request, `401`); when `false` they pass without identity headers |
-| `tls.trust-forwarded-client-cert` | `false` | Treat `client-cert-header` as identity. `true` is rejected: the agent cannot tell a certificate the proxy verified from one the client sent (#5) |
+| `tls.require-mtls` | `false` | Reject requests without a client certificate verified by Zentinel (`401`); when `false` they pass without identity headers |
+| `tls.trust-forwarded-client-cert` | `false` | Removed. `true` is rejected: a header is set by the client (#5) |
 | `headers.spiffe-id` / `trust-domain` / `workload-id` / `auth-method` / `auth-timestamp` | `X-SPIFFE-Id` / `X-SPIFFE-Trust-Domain` / `X-SPIFFE-Workload-Id` / `X-Auth-Method` / `X-Auth-Timestamp` | Names of the headers added on success |
 | `allowlist.exact` / `prefix` / `trust-domains` / `patterns` | all empty | Allowed SPIFFE IDs; all empty allows every ID |
 | `failure.spire-unavailable` | `fail_closed` | `fail_open` turns any validation failure into an allow; `cache` behaves like `fail_closed` |
@@ -196,18 +207,23 @@ Proxy-side options (`events`, `timeout-ms`, `failure-mode`):
 2. Remove the client certificate header (the configured name and
    `X-Forwarded-Client-Cert`) from the upstream request too: its value is
    whatever the client sent.
-3. There is no verifiable identity source yet (#5): allow without identity,
-   or `401` when `require-mtls` is set, regardless of the failure modes.
+3. Take the chain Zentinel verified on the connection from the request event.
+   Without one: allow without identity, or `401` when `require-mtls` is set,
+   regardless of the failure modes.
+4. Decode the certificate and any intermediates, require exactly one URI SAN
+   and that it is a `spiffe://` ID, and validate the path to a CA in the
+   SPIRE trust bundle for that ID's trust domain (`rustls-webpki`: every
+   signature, validity period and basic constraint, and the client-auth
+   extended key usage). A chain that fails gets `401`, unless
+   `failure.spire-unavailable` is `fail_open` or `failure.validation-failure`
+   is `log_and_allow`.
+5. Match the ID against the allowlist (`403` outside it) and add the identity
+   headers.
 
-Once Zentinel supplies the certificate it verified, the agent is ready to
-check it: decode the certificate and any intermediates, require exactly one
-URI SAN and that it is a `spiffe://` ID, and validate the path to a CA in the
-SPIRE trust bundle for that ID's trust domain (`rustls-webpki`: every
-signature, validity period and basic constraint, and the client-auth extended
-key usage), then match the ID against the allowlist (`403` outside it) and add
-the identity headers. Bundles would be fetched from the Workload API and
+Bundles are fetched from the Workload API when the agent starts and
 refreshed every `spire.bundle-refresh-interval` seconds (every 5 s after a
-failure, keeping the last good bundle). None of this runs today.
+failure, keeping the last good bundle). Until the first bundle arrives every
+certificate is rejected.
 
 The agent reports
 `spiffe_agent_requests_total`, `..._allowed_total`, `..._blocked_total` and

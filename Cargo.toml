@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Zentinel protocol
-zentinel-agent-protocol = "0.6.69"
+zentinel-agent-protocol = "0.6.81"
 
 # Async runtime
 tokio = { version = "1.40", features = ["full", "net"] }
@@ -35,7 +35,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 
 # X.509 certificate parsing
 x509-parser = { version = "0.16", features = ["verify"] }
-rustls-pemfile = "2"
 # Certificate path validation against the SPIRE trust bundle
 rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
 rustls-pki-types = "1"
@@ -46,7 +45,6 @@ serde_json = "1.0"
 
 # Encoding
 base64 = "0.22"
-urlencoding = "2.1"
 
 # Pattern matching
 regex = "1.10"
@@ -73,5 +71,7 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 rcgen = "0.14"
+rustls-pemfile = "2"
+urlencoding = "2.1"
 tempfile = "3.12"
 tokio-test = "0.4"

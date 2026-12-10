@@ -47,7 +47,10 @@ use zentinel_agent_protocol::{
 
 use allowlist::{AllowlistMatch, SpiffeIdAllowlist};
 use config::{FailureMode, SpiffeAgentConfig, ValidationFailureAction};
-use spiffe::{validate_certificate, TrustBundleCache, ValidationResult, WorkloadApiClient};
+use spiffe::{
+    decode_verified_chain, validate_certificate_chain, TrustBundleCache, ValidationResult,
+    WorkloadApiClient,
+};
 
 /// Get current time in milliseconds since Unix epoch.
 fn now_ms() -> u64 {
@@ -83,7 +86,7 @@ struct Args {
     )]
     spire_socket: PathBuf,
 
-    /// Deny every request that has no verifiable client identity (sets
+    /// Deny every request without a client certificate Zentinel verified (sets
     /// `tls.require-mtls`). A `config { }` block from the proxy replaces the
     /// whole configuration, including this setting.
     #[arg(long, env = "SPIFFE_REQUIRE_MTLS")]
@@ -114,9 +117,8 @@ pub struct SpiffeAgent {
     requests_blocked: AtomicU64,
     /// Whether the agent is draining.
     draining: RwLock<bool>,
-    /// Background task keeping `bundle_cache` filled from SPIRE; started the
-    /// first time a configuration reads client certificates. `validate()`
-    /// refuses the only such setting today, so it does not run yet (#5).
+    /// Background task keeping `bundle_cache` filled from SPIRE; started with
+    /// the agent (when a Tokio runtime is running).
     bundle_watch: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -157,12 +159,9 @@ impl SpiffeAgent {
         Ok(agent)
     }
 
-    /// Start fetching SPIRE trust bundles if this configuration reads
-    /// forwarded certificates. Without bundles every certificate is rejected.
+    /// Start fetching SPIRE trust bundles, once. Without bundles every
+    /// client certificate is rejected.
     fn ensure_bundle_watch(&self, config: &SpiffeAgentConfig) {
-        if !config.tls.trust_forwarded_client_cert {
-            return;
-        }
         let Ok(mut watch) = self.bundle_watch.lock() else {
             return;
         };
@@ -171,7 +170,7 @@ impl SpiffeAgent {
         }
         info!(
             spire_socket = %self.workload_client.socket_path().display(),
-            "Fetching SPIRE trust bundles to verify forwarded client certificates"
+            "Fetching SPIRE trust bundles to verify client certificates"
         );
         *watch = Some(
             Arc::clone(&self.workload_client)
@@ -197,16 +196,6 @@ impl SpiffeAgent {
 
         info!("SPIFFE agent reconfigured");
         Ok(())
-    }
-
-    /// Get a header value from the headers map (case-insensitive).
-    fn get_header<'a>(headers: &'a HashMap<String, Vec<String>>, name: &str) -> Option<&'a str> {
-        let name_lower = name.to_lowercase();
-        headers
-            .iter()
-            .find(|(k, _)| k.to_lowercase() == name_lower)
-            .and_then(|(_, v)| v.first())
-            .map(|s| s.as_str())
     }
 
     /// Remove every identity header this agent emits from the upstream
@@ -491,43 +480,35 @@ impl AgentHandlerV2 for SpiffeAgent {
         self.requests_processed.fetch_add(1, Ordering::Relaxed);
         let config = self.config.read().await;
 
-        // Zentinel does not tell agents which peer certificate it verified, and
-        // it never sets the client-certificate header itself, so that header is
-        // client-controlled. `validate()` refuses the opt-in, so in a running
-        // agent there is no verifiable identity source at all and every request
-        // takes this branch. The path below (chain validation against the
-        // SPIRE bundle) waits for a verified certificate source (#5).
-        if !config.tls.trust_forwarded_client_cert {
-            if config.tls.require_mtls {
-                debug!("No verifiable client identity source, mTLS required");
-                return self.build_unauthorized_response(
-                    "No verifiable client identity (the client certificate header is not trusted)",
-                    401,
-                );
-            }
-            return Self::build_anonymous_allow(&config);
-        }
-
-        // Get client certificate from header
-        let cert_header = match Self::get_header(&event.headers, &config.tls.client_cert_header) {
-            Some(cert) => cert,
-            None => {
+        // The client certificate is the chain Zentinel verified in the TLS
+        // handshake of this connection (a listener with `client-auth`), sent
+        // in the request metadata. A request header is never read: its value
+        // is whatever the client sent (#5).
+        let chain = match event.metadata.client_cert_chain.as_deref() {
+            Some(chain) if !chain.is_empty() => chain,
+            _ => {
                 if config.tls.require_mtls {
-                    debug!("No client certificate, mTLS required");
-                    return self.build_unauthorized_response("No client certificate", 401);
+                    debug!("No verified client certificate, mTLS required");
+                    return self.build_unauthorized_response(
+                        "No verified client certificate (the listener needs client-auth)",
+                        401,
+                    );
                 }
                 // mTLS not required, allow through without an identity
                 return Self::build_anonymous_allow(&config);
             }
         };
 
-        // A forwarded certificate is only identity if it chains to the SPIRE
-        // trust bundle. Always verify: an empty or missing bundle rejects the
-        // certificate instead of skipping verification.
+        // The proxy checked the chain against its listener's `ca-file`; it is
+        // an identity only if it also chains to the SPIRE trust bundle of its
+        // own trust domain. Always verify: an empty or missing bundle rejects
+        // the certificate instead of skipping verification.
         let trust_bundles = self.bundle_cache.get_all().await;
 
         // Validate the certificate
-        let validation = match validate_certificate(cert_header, Some(&trust_bundles)) {
+        let validation = match decode_verified_chain(chain)
+            .and_then(|chain| validate_certificate_chain(chain, Some(&trust_bundles)))
+        {
             Ok(result) => result,
             Err(e) => {
                 let error_msg = e.to_string();
@@ -700,25 +681,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_header_case_insensitive() {
-        let mut headers = HashMap::new();
-        headers.insert(
-            "X-Forwarded-Client-Cert".to_string(),
-            vec!["cert-data".to_string()],
-        );
-
-        assert_eq!(
-            SpiffeAgent::get_header(&headers, "x-forwarded-client-cert"),
-            Some("cert-data")
-        );
-        assert_eq!(
-            SpiffeAgent::get_header(&headers, "X-FORWARDED-CLIENT-CERT"),
-            Some("cert-data")
-        );
-        assert_eq!(SpiffeAgent::get_header(&headers, "nonexistent"), None);
-    }
-
-    #[tokio::test]
     async fn test_reconfigure() {
         let config = test_config();
         let agent = SpiffeAgent::new(config).unwrap();
@@ -887,6 +849,7 @@ mod tests {
                 upstream_id: None,
                 timestamp: "2026-10-21T00:00:00Z".to_string(),
                 traceparent: None,
+                client_cert_chain: None,
             },
             method: "GET".to_string(),
             uri: "/".to_string(),
@@ -895,6 +858,14 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), vec![v.to_string()]))
                 .collect(),
         }
+    }
+
+    /// A request on a connection whose client certificate chain Zentinel
+    /// verified (base64 DER, leaf first).
+    fn verified_request(chain: Vec<String>) -> RequestHeadersEvent {
+        let mut event = request(&[]);
+        event.metadata.client_cert_chain = Some(chain);
+        event
     }
 
     /// Headers a client tries to smuggle in, plus a forged certificate.
@@ -980,15 +951,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_rule_a_identity_headers_stripped_on_fail_open() {
-        // Even the opt-in path's fail-open / log-and-allow branches must strip.
+        // A verified chain that fails validation (here: no SPIRE bundle) under
+        // fail-open or log-and-allow still lets the request through without
+        // an identity, and must strip.
         let config = test_config();
         let agent = SpiffeAgent::new(config.clone()).unwrap();
-        {
-            let mut cfg = agent.config.write().await;
-            cfg.tls.trust_forwarded_client_cert = true; // bypasses validate()
-            cfg.failure.spire_unavailable = FailureMode::FailOpen;
-        }
-        let response = agent.on_request_headers(spoofed_request()).await;
+        agent.config.write().await.failure.spire_unavailable = FailureMode::FailOpen;
+        let forged = || {
+            let mut event = spoofed_request();
+            event.metadata.client_cert_chain = Some(vec![SELF_SIGNED_SPIFFE_CERT_B64.to_string()]);
+            event
+        };
+        let response = agent.on_request_headers(forged()).await;
         assert_eq!(status(&response), None);
         assert_identity_headers_stripped(&response, &config);
 
@@ -997,7 +971,7 @@ mod tests {
             cfg.failure.spire_unavailable = FailureMode::FailClosed;
             cfg.failure.validation_failure = ValidationFailureAction::LogAndAllow;
         }
-        let response = agent.on_request_headers(spoofed_request()).await;
+        let response = agent.on_request_headers(forged()).await;
         assert_eq!(status(&response), None);
         assert_identity_headers_stripped(&response, &config);
     }
@@ -1013,8 +987,8 @@ mod tests {
             spiffe::extract_spiffe_id_from_cert(&der).unwrap(),
             "spiffe://example.org/frontend"
         );
-        assert!(validate_certificate(SELF_SIGNED_SPIFFE_CERT_B64, None).is_err());
-        assert!(validate_certificate(SELF_SIGNED_SPIFFE_CERT_B64, Some(&HashMap::new())).is_err());
+        assert!(validate_certificate_chain(vec![der.clone()], None).is_err());
+        assert!(validate_certificate_chain(vec![der], Some(&HashMap::new())).is_err());
     }
 
     #[tokio::test]
@@ -1055,40 +1029,31 @@ mod tests {
         assert!(!cfg.tls.trust_forwarded_client_cert);
         drop(cfg);
         assert!(agent.config_version.read().await.is_none());
-        assert!(
-            agent.bundle_watch.lock().unwrap().is_none(),
-            "a refused configuration must not start the bundle watch"
-        );
     }
 
     #[tokio::test]
-    async fn test_bundle_watch_starts_only_for_a_config_that_reads_certificates() {
-        // Groundwork for a verified certificate source (#5): the watch is
-        // started once, and only for a configuration that reads certificates.
+    async fn test_bundle_watch_starts_with_the_agent() {
+        // Every verified chain is checked against the SPIRE bundle, so the
+        // agent fetches bundles from the start, and only once.
         let agent = SpiffeAgent::new(test_config()).unwrap();
-        agent.ensure_bundle_watch(&test_config());
-        assert!(agent.bundle_watch.lock().unwrap().is_none());
-
-        let mut reads = test_config();
-        reads.tls.trust_forwarded_client_cert = true; // bypasses validate()
-        agent.ensure_bundle_watch(&reads);
         assert!(agent.bundle_watch.lock().unwrap().is_some());
-        // No SPIRE, so no bundle: a forged certificate is still refused.
-        *agent.config.write().await = reads;
-        agent.config.write().await.tls.require_mtls = true;
-        let response = agent.on_request_headers(spoofed_request()).await;
-        assert_eq!(status(&response), Some(401));
-        assert!(set(&response).is_empty());
+        agent.ensure_bundle_watch(&test_config());
+        assert!(agent.bundle_watch.lock().unwrap().is_some());
     }
 
     #[tokio::test]
-    async fn test_rule_b_opt_in_still_requires_trust_bundle_verification() {
-        // Defence in depth: if the opt-in flag were ever set, a certificate
-        // that does not chain to the trust bundle (here: the bundle cache is
-        // empty, as it is whenever SPIRE has not delivered one) is rejected.
-        let agent = SpiffeAgent::new(test_config()).unwrap();
-        agent.config.write().await.tls.trust_forwarded_client_cert = true;
-        let response = agent.on_request_headers(spoofed_request()).await;
+    async fn test_verified_chain_still_requires_trust_bundle_verification() {
+        // Zentinel checked the chain against its listener's CA, which need not
+        // be SPIRE's. Without a SPIRE bundle (none delivered yet) a verified
+        // chain is not an identity.
+        let mut config = test_config();
+        config.tls.require_mtls = true;
+        let agent = SpiffeAgent::new(config).unwrap();
+        let response = agent
+            .on_request_headers(verified_request(vec![
+                SELF_SIGNED_SPIFFE_CERT_B64.to_string()
+            ]))
+            .await;
         assert_eq!(status(&response), Some(401));
         assert!(set(&response).is_empty());
         assert_eq!(agent.requests_allowed.load(Ordering::Relaxed), 0);
@@ -1119,16 +1084,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rule_c_require_mtls_opt_in_missing_cert_denies_even_fail_open() {
+    async fn test_rule_c_require_mtls_missing_or_empty_chain_denies_even_fail_open() {
         let agent = SpiffeAgent::new(test_config()).unwrap();
         {
             let mut cfg = agent.config.write().await;
-            cfg.tls.trust_forwarded_client_cert = true;
             cfg.tls.require_mtls = true;
             cfg.failure.spire_unavailable = FailureMode::FailOpen;
         }
-        let response = agent.on_request_headers(request(&[])).await;
-        assert_eq!(status(&response), Some(401));
+        for event in [request(&[]), verified_request(Vec::new())] {
+            let response = agent.on_request_headers(event).await;
+            assert_eq!(status(&response), Some(401));
+        }
     }
 
     #[tokio::test]
@@ -1145,9 +1111,10 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Forwarded certificates are path-validated against the SPIRE bundle
-    // (zentinelproxy/zentinel-agent-spiffe#5). Certificates are minted with
-    // rcgen per test: a SPIRE-like root, an optional intermediate, and SVIDs.
+    // Certificates Zentinel verified are path-validated against the SPIRE
+    // bundle (zentinelproxy/zentinel-agent-spiffe#5). Certificates are minted
+    // with rcgen per test: a SPIRE-like root, an optional intermediate, and
+    // SVIDs.
     // ---------------------------------------------------------------------
 
     struct Ca {
@@ -1247,12 +1214,23 @@ mod tests {
         urlencoding::encode(&pems.concat()).into_owned()
     }
 
-    /// An agent that reads the forwarded header (bypassing `validate()`, which
-    /// refuses that), with `bundles` loaded as if fetched from SPIRE. It
-    /// exercises the chain validation a verified certificate source will use.
-    async fn opt_in_agent(bundles: &[(&str, &Ca)]) -> SpiffeAgent {
+    /// `pems` as Zentinel sends a verified chain: base64 DER, in order.
+    fn verified(pems: &[&str]) -> RequestHeadersEvent {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let chain = pems
+            .iter()
+            .flat_map(|pem| {
+                rustls_pemfile::certs(&mut std::io::Cursor::new(pem.as_bytes()))
+                    .map(|der| BASE64.encode(der.unwrap()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        verified_request(chain)
+    }
+
+    /// An agent with `bundles` loaded as if fetched from SPIRE.
+    async fn agent_with_bundles(bundles: &[(&str, &Ca)]) -> SpiffeAgent {
         let agent = SpiffeAgent::new(test_config()).unwrap();
-        agent.config.write().await.tls.trust_forwarded_client_cert = true;
         let mut map: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
         for (domain, ca) in bundles {
             map.entry(domain.to_string())
@@ -1273,14 +1251,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_forwarded_svid_signed_by_bundle_ca_authenticates() {
+    async fn test_verified_svid_signed_by_bundle_ca_authenticates() {
         let root = root_ca("spire root");
-        let agent = opt_in_agent(&[("example.org", &root)]).await;
+        let agent = agent_with_bundles(&[("example.org", &root)]).await;
         let leaf = mint(&["spiffe://example.org/frontend"], &root, Kind::Svid);
 
-        let response = agent
-            .on_request_headers(request(&[("X-Forwarded-Client-Cert", &xfcc(&[&leaf]))]))
-            .await;
+        let response = agent.on_request_headers(verified(&[&leaf])).await;
         assert_eq!(status(&response), None);
         assert_eq!(
             spiffe_id_set(&response).as_deref(),
@@ -1289,12 +1265,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_forwarded_svid_issued_by_intermediate_authenticates() {
+    async fn test_verified_svid_issued_by_intermediate_authenticates() {
         // SPIRE with an upstream authority (or a nested SPIRE server) issues
-        // SVIDs from an intermediate; the front proxy forwards leaf + chain.
+        // SVIDs from an intermediate; Zentinel sends leaf + chain.
         let root = root_ca("spire root");
         let intermediate = intermediate_ca("spire intermediate", &root);
-        let agent = opt_in_agent(&[("example.org", &root)]).await;
+        let agent = agent_with_bundles(&[("example.org", &root)]).await;
         let leaf = mint(
             &["spiffe://example.org/frontend"],
             &intermediate,
@@ -1302,10 +1278,7 @@ mod tests {
         );
 
         let response = agent
-            .on_request_headers(request(&[(
-                "X-Forwarded-Client-Cert",
-                &xfcc(&[&leaf, &intermediate.pem]),
-            )]))
+            .on_request_headers(verified(&[&leaf, &intermediate.pem]))
             .await;
         assert_eq!(status(&response), None, "{:?}", response.audit);
         assert_eq!(
@@ -1314,59 +1287,51 @@ mod tests {
         );
 
         // Without the intermediate there is no path to the root.
-        let response = agent
-            .on_request_headers(request(&[("X-Forwarded-Client-Cert", &xfcc(&[&leaf]))]))
-            .await;
+        let response = agent.on_request_headers(verified(&[&leaf])).await;
         assert_eq!(status(&response), Some(401));
         assert!(spiffe_id_set(&response).is_none());
     }
 
     #[tokio::test]
-    async fn test_forwarded_cert_from_another_ca_is_rejected() {
+    async fn test_verified_cert_from_another_ca_is_rejected() {
         let root = root_ca("spire root");
         let attacker = root_ca("attacker root");
-        let agent = opt_in_agent(&[("example.org", &root), ("evil.org", &attacker)]).await;
+        let agent = agent_with_bundles(&[("example.org", &root), ("evil.org", &attacker)]).await;
 
         // An attacker-issued certificate claiming example.org, and the
         // attacker's own trust domain's bundle cannot vouch for example.org.
         let forged = mint(&["spiffe://example.org/frontend"], &attacker, Kind::Svid);
         // The self-signed fixture, too.
-        for header in [xfcc(&[&forged]), SELF_SIGNED_SPIFFE_CERT_B64.to_string()] {
-            let response = agent
-                .on_request_headers(request(&[("X-Forwarded-Client-Cert", &header)]))
-                .await;
+        for event in [
+            verified(&[&forged]),
+            verified_request(vec![SELF_SIGNED_SPIFFE_CERT_B64.to_string()]),
+        ] {
+            let response = agent.on_request_headers(event).await;
             assert_eq!(status(&response), Some(401));
             assert!(spiffe_id_set(&response).is_none());
         }
     }
 
     #[tokio::test]
-    async fn test_forwarded_ca_certificate_is_not_an_identity() {
+    async fn test_verified_ca_certificate_is_not_an_identity() {
         // A CA certificate issued under the bundle is not an X.509-SVID: a
         // leaf must not be a CA. A single signature check accepted it.
         let root = root_ca("spire root");
-        let agent = opt_in_agent(&[("example.org", &root)]).await;
+        let agent = agent_with_bundles(&[("example.org", &root)]).await;
         let ca_cert = mint(&["spiffe://example.org/frontend"], &root, Kind::CaCert);
 
-        let response = agent
-            .on_request_headers(request(&[("X-Forwarded-Client-Cert", &xfcc(&[&ca_cert]))]))
-            .await;
+        let response = agent.on_request_headers(verified(&[&ca_cert])).await;
         assert_eq!(status(&response), Some(401));
         assert!(spiffe_id_set(&response).is_none());
     }
 
     #[tokio::test]
-    async fn test_forwarded_server_only_certificate_is_not_a_client_identity() {
+    async fn test_verified_server_only_certificate_is_not_a_client_identity() {
         let root = root_ca("spire root");
-        let agent = opt_in_agent(&[("example.org", &root)]).await;
+        let agent = agent_with_bundles(&[("example.org", &root)]).await;
         let server_only = mint(&["spiffe://example.org/frontend"], &root, Kind::ServerOnly);
 
-        let response = agent
-            .on_request_headers(request(&[(
-                "X-Forwarded-Client-Cert",
-                &xfcc(&[&server_only]),
-            )]))
-            .await;
+        let response = agent.on_request_headers(verified(&[&server_only])).await;
         assert_eq!(status(&response), Some(401));
         assert!(spiffe_id_set(&response).is_none());
     }
@@ -1376,7 +1341,7 @@ mod tests {
         // An X.509-SVID has exactly one URI SAN. Which of two is "the"
         // identity is ambiguous, so reject instead of picking the first.
         let root = root_ca("spire root");
-        let agent = opt_in_agent(&[("example.org", &root)]).await;
+        let agent = agent_with_bundles(&[("example.org", &root)]).await;
         let two = mint(
             &[
                 "spiffe://example.org/frontend",
@@ -1386,11 +1351,33 @@ mod tests {
             Kind::Svid,
         );
 
+        let response = agent.on_request_headers(verified(&[&two])).await;
+        assert_eq!(status(&response), Some(401));
+        assert!(spiffe_id_set(&response).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_valid_svid_in_the_header_is_not_an_identity() {
+        // A real workload's certificate is not a secret. Sent in a header, it
+        // must not authenticate: only the chain Zentinel verified does.
+        let root = root_ca("spire root");
+        let agent = agent_with_bundles(&[("example.org", &root)]).await;
+        agent.config.write().await.tls.require_mtls = true;
+        let leaf = mint(&["spiffe://example.org/frontend"], &root, Kind::Svid);
+
         let response = agent
-            .on_request_headers(request(&[("X-Forwarded-Client-Cert", &xfcc(&[&two]))]))
+            .on_request_headers(request(&[("X-Forwarded-Client-Cert", &xfcc(&[&leaf]))]))
             .await;
         assert_eq!(status(&response), Some(401));
         assert!(spiffe_id_set(&response).is_none());
+
+        // The same certificate as the verified chain authenticates.
+        let response = agent.on_request_headers(verified(&[&leaf])).await;
+        assert_eq!(status(&response), None);
+        assert_eq!(
+            spiffe_id_set(&response).as_deref(),
+            Some("spiffe://example.org/frontend")
+        );
     }
 
     #[tokio::test]
