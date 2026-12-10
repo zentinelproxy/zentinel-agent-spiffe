@@ -37,11 +37,10 @@ impl SpiffeAgentConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.tls.trust_forwarded_client_cert {
             return Err(format!(
-                "tls.trust-forwarded-client-cert is set, but Zentinel does not tell agents \
-                 which client certificate it verified and does not set `{}` itself, so that \
-                 header is client-controlled: a forged certificate fails path validation \
-                 against the SPIRE trust bundle, but a copy of any real workload's \
-                 certificate (which is not a secret) would pass; refusing the configuration \
+                "tls.trust-forwarded-client-cert is not supported: `{}` is set by the client, \
+                 and a copy of any real workload's certificate (which is not a secret) would \
+                 pass validation. The agent reads the client certificate Zentinel verified \
+                 on a listener with client-auth from the request event; remove the option \
                  (zentinelproxy/zentinel-agent-spiffe#5)",
                 self.tls.client_cert_header
             ));
@@ -144,26 +143,24 @@ fn default_api_timeout_ms() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TlsConfig {
-    /// Header containing client certificate (URL-encoded PEM or base64 DER).
+    /// Client certificate header removed from the upstream request (with the
+    /// default `X-Forwarded-Client-Cert`). It is never read as an identity.
     #[serde(default = "default_client_cert_header")]
     pub client_cert_header: String,
 
     /// Require mTLS for all requests.
     ///
-    /// With no verifiable identity source every request is denied while this
-    /// is set; it never falls back to allowing the request.
+    /// A request without a client certificate verified by Zentinel (the
+    /// listener needs `client-auth`) is denied while this is set; it never
+    /// falls back to allowing the request.
     #[serde(default)]
     pub require_mtls: bool,
 
-    /// Treat `client-cert-header` as the client's certificate.
-    ///
-    /// Zentinel does not set that header, so unless a trusted TLS-terminating
-    /// proxy in front of Zentinel sets it (and strips any client-supplied
-    /// copy), its value is chosen by the client. Defaults to `false`: the
-    /// header is then never read, and it is removed from the upstream request.
-    ///
-    /// A configuration that sets this to `true` is rejected: the agent cannot
-    /// tell a certificate the proxy verified from one the client sent (see
+    /// Former opt-in to treat `client-cert-header` as the client's
+    /// certificate. The header is never read and is removed from the upstream
+    /// request; the agent takes the certificate Zentinel verified from the
+    /// request event instead. A configuration that sets this to `true` is
+    /// rejected, so a deployment that relied on it fails loudly (see
     /// zentinelproxy/zentinel-agent-spiffe#5).
     #[serde(default)]
     pub trust_forwarded_client_cert: bool,

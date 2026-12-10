@@ -106,63 +106,6 @@ pub struct CertificateInfo {
     pub claims: HashMap<String, String>,
 }
 
-/// Decode a client certificate from a header value, plus any intermediates
-/// that follow it.
-///
-/// Supports URL-encoded PEM, raw PEM (newlines replaced with spaces) and
-/// base64-encoded DER. The first certificate is the leaf (the SVID). Further PEM blocks, if
-/// present, are treated as untrusted intermediates for path building; they
-/// never act as trust anchors.
-pub fn decode_certificate_chain(header_value: &str) -> Result<Vec<Vec<u8>>, ValidationError> {
-    let header_value = header_value.trim();
-
-    // Try URL-decoded PEM first
-    if let Ok(decoded) = urlencoding::decode(header_value) {
-        let decoded_str = decoded.as_ref();
-        if decoded_str.contains("-----BEGIN CERTIFICATE-----") {
-            trace!("Decoding URL-encoded PEM certificate");
-            return parse_pem_chain_to_der(decoded_str);
-        }
-    }
-
-    // Try raw PEM (with spaces instead of newlines)
-    if header_value.contains("-----BEGIN CERTIFICATE-----")
-        || header_value.contains("BEGIN CERTIFICATE")
-    {
-        trace!("Decoding raw PEM certificate");
-        // Replace spaces that might be newlines
-        let pem_str = header_value
-            .replace(
-                "-----BEGIN CERTIFICATE----- ",
-                "-----BEGIN CERTIFICATE-----\n",
-            )
-            .replace(" -----END CERTIFICATE-----", "\n-----END CERTIFICATE-----");
-        return parse_pem_chain_to_der(&pem_str);
-    }
-
-    // Try base64-encoded DER
-    trace!("Trying base64-encoded DER certificate");
-    BASE64
-        .decode(header_value)
-        .map(|der| vec![der])
-        .map_err(|e| ValidationError::DecodingFailed(format!("Base64 decode failed: {}", e)))
-}
-
-/// Parse every PEM certificate in a string to DER bytes, in order.
-fn parse_pem_chain_to_der(pem_str: &str) -> Result<Vec<Vec<u8>>, ValidationError> {
-    let mut reader = std::io::Cursor::new(pem_str.as_bytes());
-    let certs = rustls_pemfile::certs(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ValidationError::ParseFailed(format!("PEM parse failed: {}", e)))?;
-
-    if certs.is_empty() {
-        return Err(ValidationError::ParseFailed(
-            "No certificate found in PEM".to_string(),
-        ));
-    }
-    Ok(certs.into_iter().map(|c| c.to_vec()).collect())
-}
-
 /// Extract the SPIFFE ID from an X.509 certificate.
 ///
 /// The SPIFFE ID is stored in the Subject Alternative Name (SAN) URI extension.
@@ -199,24 +142,41 @@ pub fn extract_spiffe_id_from_cert(cert_der: &[u8]) -> Result<String, Validation
     }
 }
 
-/// Validate a client certificate and extract SPIFFE identity.
+/// Decode the chain Zentinel sends in `RequestMetadata::client_cert_chain`:
+/// leaf first, each certificate base64-encoded DER.
+pub fn decode_verified_chain(chain: &[String]) -> Result<Vec<Vec<u8>>, ValidationError> {
+    chain
+        .iter()
+        .map(|cert| {
+            BASE64.decode(cert.trim()).map_err(|e| {
+                ValidationError::DecodingFailed(format!("Base64 decode failed: {}", e))
+            })
+        })
+        .collect()
+}
+
+/// Validate a client certificate chain (DER, leaf first) and extract the
+/// SPIFFE identity. The certificates after the leaf are untrusted
+/// intermediates for path building; they never act as trust anchors.
 ///
 /// This performs:
-/// 1. Certificate decoding (from header format)
-/// 2. Certificate parsing
-/// 3. SPIFFE ID extraction from SAN
-/// 4. Validity period check
-/// 5. Path validation against the trust bundle of the SVID's trust domain
+/// 1. Certificate parsing
+/// 2. SPIFFE ID extraction from SAN
+/// 3. Validity period check
+/// 4. Path validation against the trust bundle of the SVID's trust domain
 ///
 /// A certificate is only ever accepted if it chains to a CA in the bundle
 /// for its own trust domain. `None`, an empty map, or a map without that
 /// trust domain all reject: there is no "parse only" mode.
-pub fn validate_certificate(
-    cert_header: &str,
+pub fn validate_certificate_chain(
+    mut chain: Vec<Vec<u8>>,
     trust_bundles: Option<&HashMap<String, Vec<Vec<u8>>>>,
 ) -> Result<ValidationResult, ValidationError> {
-    // Decode the certificate and any intermediates sent with it
-    let mut chain = decode_certificate_chain(cert_header)?;
+    if chain.is_empty() {
+        return Err(ValidationError::DecodingFailed(
+            "No certificate in the chain".to_string(),
+        ));
+    }
     let cert_der = chain.remove(0);
     let intermediates = chain;
 
@@ -424,12 +384,19 @@ aiAiEAtest56789=
 -----END CERTIFICATE-----"#;
 
     #[test]
-    fn test_decode_base64_der() {
-        // A minimal DER-encoded certificate (just checking decode works)
-        let base64_der = "MIIB"; // Truncated for test
-        let result = decode_certificate_chain(base64_der);
-        // Should fail on parse but decode should work
-        assert!(result.is_ok() || matches!(result, Err(ValidationError::DecodingFailed(_))));
+    fn test_decode_verified_chain() {
+        assert_eq!(
+            decode_verified_chain(&["AQI=".to_string(), "Aw==".to_string()]).unwrap(),
+            vec![vec![1, 2], vec![3]]
+        );
+        assert!(matches!(
+            decode_verified_chain(&["not base64!".to_string()]),
+            Err(ValidationError::DecodingFailed(_))
+        ));
+        assert!(matches!(
+            validate_certificate_chain(Vec::new(), None),
+            Err(ValidationError::DecodingFailed(_))
+        ));
     }
 
     #[test]
